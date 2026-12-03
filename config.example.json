@@ -1,0 +1,38 @@
+{
+  "version": "2.0.0",
+  "default_hops": 2,
+  "default_window_sec": 5.0,
+  "stack_diff_commits": 8,
+  "max_workers": 6,
+  "excluded_globs": [
+    "!node_modules/**",
+    "!.git/**",
+    "!dist/**",
+    "!build/**",
+    "!target/**",
+    "!vendor/**",
+    "!__pycache__/**",
+    "!.venv/**",
+    "!*.lock",
+    "!go.sum"
+  ],
+  "secret_key_patterns": [
+    "DSN",
+    "SECRET",
+    "PASSWORD",
+    "TOKEN",
+    "PEPPER",
+    "PRIVATE",
+    "HMAC",
+    "API_KEY",
+    "SIGNING_KEY"
+  ],
+  "noise_log_patterns": [
+    "path=/healthz?\\b",
+    "path=/readyz?\\b",
+    "path=/metrics\\b",
+    "path=/auth/status\\s+status=401\\b",
+    "\\bkube-probe\\b"
+  ],
+  "learned_playbooks_path": "~/.cache/fireworks-bug-digger/learned-playbooks.json"
+}

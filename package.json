@@ -1,0 +1,60 @@
+{
+  "name": "@yizhiyanhua-ai/fireworks-bug-digger",
+  "version": "2.1.0",
+  "description": "Zero-dependency deterministic 60-second multi-language causal root-cause debugger across Go, TypeScript/JS, Python, Rust, Java/Kotlin, PostgreSQL, and Kubernetes.",
+  "keywords": [
+    "claude-code",
+    "codex",
+    "antigravity",
+    "agent-skills",
+    "skill",
+    "debugging",
+    "root-cause-analysis",
+    "fault-localization",
+    "stack-trace",
+    "git-bisect",
+    "devtools"
+  ],
+  "author": "yizhiyanhua-ai",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yizhiyanhua-ai/fireworks-bug-digger.git"
+  },
+  "bugs": {
+    "url": "https://github.com/yizhiyanhua-ai/fireworks-bug-digger/issues"
+  },
+  "homepage": "https://github.com/yizhiyanhua-ai/fireworks-bug-digger",
+  "bin": {
+    "fbd": "bin/fbd",
+    "fireworks-bug-digger": "bin/fbd"
+  },
+  "scripts": {
+    "test": "python3 -m unittest discover -s tests -v",
+    "check": "python3 tools/distribution.py --check",
+    "sync": "python3 tools/distribution.py --sync",
+    "version": "python3 scripts/fbd.py version"
+  },
+  "files": [
+    "SKILL.md",
+    "README.md",
+    "README.zh.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "config.example.json",
+    "agents/",
+    "assets/",
+    "bin/",
+    "references/",
+    "scripts/",
+    "tests/"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}

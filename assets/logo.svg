@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <!-- Swiss Kinetic Precision Probe mark for fireworks-bug-digger (fbd) -->
+  <g transform="translate(250.0 262.0)">
+    <!-- Symmetric split scope arcs & orthogonal reticle ticks framing the root cause -->
+    <g fill="#273244">
+      <path d="M -114.93 -24.43 A 117.50 117.50 0 0 1 -24.43 -114.93 A 13.50 13.50 0 0 1 -18.82 -88.52 A 90.50 90.50 0 0 0 -88.52 -18.82 A 13.50 13.50 0 0 1 -114.93 -24.43 Z" />
+      <path d="M 114.93 24.43 A 117.50 117.50 0 0 1 24.43 114.93 A 13.50 13.50 0 0 1 18.82 88.52 A 90.50 90.50 0 0 0 88.52 18.82 A 13.50 13.50 0 0 1 114.93 24.43 Z" />
+      <path d="M -83.79 -68.94 L -110.66 -95.81 A 10.50 10.50 0 0 1 -95.81 -110.66 L -68.94 -83.79 A 10.50 10.50 0 0 1 -83.79 -68.94 Z" />
+      <path d="M 83.79 68.94 L 110.66 95.81 A 10.50 10.50 0 0 1 95.81 110.66 L 68.94 83.79 A 10.50 10.50 0 0 1 83.79 68.94 Z" />
+    </g>
+
+    <!-- Three parallel multi-dimensional probe beams slicing along the causal diagonal -->
+    <g fill="#FF5226">
+      <path d="M -153.44 81.32 L -88.39 16.26 L -70.00 34.65 L -135.06 99.70 A 13.00 13.00 0 0 1 -153.44 81.32 Z" />
+      <path d="M -140.01 120.21 L -42.43 22.63 L -22.63 42.43 L -120.21 140.01 A 14.00 14.00 0 0 1 -140.01 120.21 Z" />
+      <path d="M -99.70 135.06 L -34.65 70.00 L -16.26 88.39 L -81.32 153.44 A 13.00 13.00 0 0 1 -99.70 135.06 Z" />
+    </g>
+
+    <!-- Central Root-Cause Target Core locked at crosshair origin -->
+    <circle cx="0" cy="0" r="24" fill="#FF9500" />
+
+    <!-- Symmetric radial firework burst upon root-cause lock -->
+    <path d="M 7.19 -43.45 L 19.03 -147.26 A 12.00 12.00 0 0 1 42.51 -142.27 L 11.10 -42.62 Z" fill="#FF5226" />
+    <path d="M 20.71 -43.38 L 73.51 -162.63 A 13.00 13.00 0 0 1 96.36 -150.23 L 25.10 -40.99 Z" fill="#FF9500" />
+    <path d="M 27.58 -31.82 L 132.58 -153.09 A 14.50 14.50 0 0 1 153.09 -132.58 L 31.82 -27.58 Z" fill="#FF5226" />
+    <path d="M 40.99 -25.10 L 150.23 -96.36 A 13.00 13.00 0 0 1 162.63 -73.51 L 43.38 -20.71 Z" fill="#FF9500" />
+    <path d="M 42.62 -11.10 L 142.27 -42.51 A 12.00 12.00 0 0 1 147.26 -19.03 L 43.45 -7.19 Z" fill="#FF5226" />
+    
+  </g>
+</svg>

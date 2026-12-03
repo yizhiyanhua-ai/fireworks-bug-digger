@@ -1,0 +1,4 @@
+interface:
+  display_name: "Fireworks Bug Digger"
+  short_description: "60-second multi-language causal root-cause debugger (Go, TS/JS, Python, Rust, Java, SQL, K8s)"
+  default_prompt: "Use $fireworks-bug-digger to run parallel triage, stack-to-diff intersection, multi-language trap scanning, and minimal repro slicing to pinpoint the root cause in under 60 seconds without dumping secrets."

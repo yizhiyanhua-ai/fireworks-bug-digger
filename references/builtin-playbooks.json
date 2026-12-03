@@ -1,0 +1,110 @@
+[
+  {
+    "id": "PB-01-SILENT-503",
+    "title": "静默吞错 503 + 快速失败 (duration < 100ms)",
+    "languages": ["go", "ts", "py", "java", "rust"],
+    "signatures": ["503", "fast_fail_503", "silent_error_collapse"],
+    "root_cause": "Write/Mutation handler 捕获了依赖为 nil、Env 开关缺失或底层数据库/校验错误，但未写结构化 error 日志直接返回通用 503，导致排查时仅见 HTTP access log。",
+    "fast_check": "查看 D1 top_suspects 中标记为 [SILENT] 且匹配请求参数 (hints) 的分支，对照 D3 missing_in_runtime_env 与最近 DB/FeatureGate 开关。",
+    "fix_pattern": "补齐缺失环境/DSN 配置或修复边界失败源；同时在所有 writeError(503) 分支补全结构化 error reason 日志（不打印敏感凭据）。"
+  },
+  {
+    "id": "PB-02-SCHEMA-DRIFT-RLS",
+    "title": "DB Schema Drift / FORCE RLS / 迁移错位",
+    "languages": ["go", "sql", "py", "ts"],
+    "signatures": ["schemadrift", "schema_drift", "sqlstate", "rls", "migration", "42501"],
+    "root_cause": "DB schema 迁移号、列 ACL 归一化、FORCE RLS 策略与运行态二进制校验期望不一致，或 read/write 角色缺少目标列权限。",
+    "fast_check": "在 log-sieve correlated_anomalies 中提取 sqlstate=/stage= 报错，结合 fbd k8s-baseline 核对最近迁移 Job 状态并用 fixture-hunt 跑现成集成切片。",
+    "fix_pattern": "对齐迁移 SQL 与列 ACL/RLS 策略，按最小热修原则合入对应迁移或权限归一化提交。"
+  },
+  {
+    "id": "PB-03-ENV-FEATURE-PARITY",
+    "title": "代码依赖注入 Fail-Closed 缺 Env / Origin / DSN",
+    "languages": ["go", "ts", "py", "rust", "java"],
+    "signatures": ["origin", "dsn", "feature_unavailable", "service_unavailable", "missing"],
+    "root_cause": "运行环境缺少新特性所需的 DSN、AllowedOrigin 或 Feature Flag，初始化阶段注入 nil，运行期 Fail-Closed 返回 503 或启动失败。",
+    "fast_check": "运行 fbd.py env-parity 对比 Suspect Package 读取的 ENV 与运行时 Deploy env 名单。",
+    "fix_pattern": "确认是否应在 GitOps/Secret 补齐环境变量或显式关闭未上线开关。"
+  },
+  {
+    "id": "PB-04-GITOPS-DRIFT",
+    "title": "GitOps / 本地源码 / 运行镜像基线漂移",
+    "languages": ["go", "ts", "py", "rust", "java", "k8s"],
+    "signatures": ["drift", "digest", "rollback", "main", "imagepullbackoff"],
+    "root_cause": "集群运行镜像 digest 来自历史特定分支或回滚点，与当前查看的 GitHub main 分支源码不一致，直接看 main 会误判代码路径。",
+    "fast_check": "运行 fbd k8s-baseline 核对运行 Pod 镜像 SHA 对应的精确 git commit 与距 HEAD 偏移数，再配合 D2 diff-radar 确定真实基线。",
+    "fix_pattern": "先锁定运行镜像对应的精确 commit，再基于真实基线分支定位或合入最小补丁。"
+  },
+  {
+    "id": "PB-05-PERF-CLIFF",
+    "title": "循环隐性 O(N×M) 复杂度或热点锁竞争悬崖",
+    "languages": ["go", "ts", "py", "rust", "java"],
+    "signatures": ["timeout", "slow", "duration", "latency", "slice", "lock", "208s", "hang", "deadlock"],
+    "root_cause": "大文件/长列表处理中使用循环拼接拷贝（O(N*M)）或热点行串行锁 / Go map 竞态 / Rust 跨 await 持锁导致吞吐断崖或挂死。",
+    "fast_check": "运行 fbd lang-probe 与 pprof/单点计时，Go 必跑 GOWORK=off go test -race，Rust 检查 .lock() 跨 .await。",
+    "fix_pattern": "改为线性拼接/strings.Builder/list.join O(N)、缩小锁粒度或在 .await 前显式 drop(guard)。"
+  },
+  {
+    "id": "PB-06-PRECONDITION-403-TO-503",
+    "title": "关联前置 403 / 状态不完整触发后续写入异常",
+    "languages": ["go", "ts", "py"],
+    "signatures": ["targetmemberid", "403", "routingpolicy", "binding", "department", "precondition"],
+    "root_cause": "创建资源时携带成员绑定、默认分组或特定路由策略参数，前置隐式初始化或跨服务校验因权限/配置缺口失败并折叠为 503。",
+    "fast_check": "使用 --hint 传入请求携带的特殊字段（如 TargetMemberID,RoutingPolicy），直取 D1 最高分分支并跑对应单测或 fixture-hunt 夹具。",
+    "fix_pattern": "检查前置绑定与权限初始化依赖，补齐最小集成测试覆盖并避免将前置校验失败折叠成 503。"
+  },
+  {
+    "id": "PB-07-GO-RACE-AND-CTX",
+    "title": "Go 并发竞态 / Context 断链 / GOWORK 假失败",
+    "languages": ["go"],
+    "signatures": ["concurrent map", "race", "context canceled", "deadline exceeded", "go.work", "nil pointer dereference"],
+    "root_cause": "Goroutine 并发读写无锁 map/slice、异步任务复用已 Cancel 的父 request context、直接新建脱离超时的 context.Background()，或受外层 go.work 污染报错。",
+    "fast_check": "使用 fbd locate-repro 生成带 GOWORK=off 的命令并加 -race 标志复现。",
+    "fix_pattern": "并发加 sync.RWMutex/errgroup，异步长任务改用 context.WithoutCancel(ctx) + 显式超时，测试固定 GOWORK=off。"
+  },
+  {
+    "id": "PB-08-TS-ASYNC-CONTRACT-DRIFT",
+    "title": "TypeScript/JS Floating Promise、静默 catch 与 as any 契约漂移",
+    "languages": ["ts", "js"],
+    "signatures": ["unhandledrejection", "cannot read properties of undefined", "hydrat", "typeerror", "is not a function"],
+    "root_cause": "异步函数漏写 await（Floating Promise）导致错误逃逸或状态竞争；滥用 as any/@ts-ignore 压平编译报错，运行时字段缺失直接崩溃；或 catch 块空吞错。",
+    "fast_check": "运行 fbd stack-diff 将 V8 Traceback 映射回最近 Git Diff 改动行，并用 lang-probe 扫 as any/空 catch。",
+    "fix_pattern": "补齐 await + 结构化错误边界、以 Zod/Schema runtime parse 替换 as any 盲断言。"
+  },
+  {
+    "id": "PB-09-PY-ASYNC-BLOCKING-LOOP",
+    "title": "Python async 协程阻塞事件循环 / 裸 except / 可变默认参数",
+    "languages": ["py"],
+    "signatures": ["event loop", "blocking", "asyncio", "coroutine", "never awaited", "timeouterror", "traceback"],
+    "root_cause": "在 async def 内直接调用 requests/time.sleep/同步 DB 驱动把整个事件循环卡死；裸 except: pass 吞掉关键 Traceback；或 def fn(x=[]) 导致跨请求串状态。",
+    "fast_check": "运行 fbd stack-diff 定位 Traceback 与 Diff 交集，再用 lang-probe 检出 async 内的同步阻塞调用。",
+    "fix_pattern": "使用 httpx.AsyncClient / asyncio.sleep / asyncio.to_thread，明确异常捕获并改默认参数为 None。"
+  },
+  {
+    "id": "PB-10-RUST-PANIC-OR-AWAIT-LOCK",
+    "title": "Rust 生产 .unwrap() 恐慌 / 跨 .await 持锁死锁",
+    "languages": ["rust"],
+    "signatures": ["panicked at", "called `option::unwrap()`", "called `result::unwrap()`", "rust_backtrace", "borrow_mut"],
+    "root_cause": "在非测试代码中残留 .unwrap()/.expect() 遇到边界 None/Err 直接 Abort 进程；或在异步函数跨越 .await 时持有 std::sync::MutexGuard。",
+    "fast_check": "开启 RUST_BACKTRACE=1 抓取堆栈并运行 fbd stack-diff，再用 lang-probe 扫描非测试目录 unwrap。",
+    "fix_pattern": "以 `?` / ok_or / match 显式传播错误；异步临界区缩小作用域或改用 tokio::sync::Mutex。"
+  },
+  {
+    "id": "PB-11-JAVA-TRANSACTION-OR-SWALLOW",
+    "title": "Java/Kotlin 空 catch 吞异常或 @Transactional 自调用失效",
+    "languages": ["java", "kotlin"],
+    "signatures": ["nullpointerexception", "rollback", "transactional", "connection is not available", "hikari", "sqlexception"],
+    "root_cause": "Spring AOP 代理导致同类内部调用或 private @Transactional 方法事务根本未生效（部分写入脏数据）；或 empty catch / 无界连接池耗尽。",
+    "fast_check": "用 fbd stack-diff 提取 Caused by 最深处原始业务帧并与最近 Git diff 做交集。",
+    "fix_pattern": "拆出独立 Service Bean 触发代理或编程式 TransactionTemplate，连接池设置明确泄漏阈值与超时。"
+  },
+  {
+    "id": "PB-12-K8S-OOM-OR-PROBE-KILL",
+    "title": "K8s Pod ExitCode 137 (OOMKill) / 探针雪崩重启",
+    "languages": ["k8s", "shell"],
+    "signatures": ["oomkilled", "137", "crashloopbackoff", "liveness", "readiness", "sigkill", "exit code 137"],
+    "root_cause": "容器无流式上限加载大对象触发 cgroup 内存超限被内核 SIGKILL (137)；或 livenessProbe 超时过短在 GC/冷启动期把健康实例杀进 CrashLoop。",
+    "fast_check": "运行 fbd k8s-baseline 查看容器 last_exit_code / last_terminated_reason，并检查 startupProbe 与资源 limits。",
+    "fix_pattern": "提高或补齐流式/分页限额，区分 startupProbe 与 livenessProbe 超时阈值，严禁在健康检查路径绑重度 DB 校验。"
+  }
+]
