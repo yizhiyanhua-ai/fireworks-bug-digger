@@ -136,6 +136,10 @@ func boot() {
             pb_ids = [m["id"] for m in rep["D5_playbook_matches"]]
             self.assertIn("PB-01-SILENT-503", pb_ids)
             self.assertTrue(any("go test -v ./internal/tokenapi" in r["command"] for r in rep["repro_slices"]))
+            self.assertTrue(any("clean-run --cwd" in r["isolated_command"] and "feb" in r["isolated_command"] for r in rep["repro_slices"]))
+            self.assertFalse(any("-run 'TargetMemberID'" in r["command"] for r in rep["repro_slices"]))
+            self.assertTrue(rep["trilogy_handoff"]["next_actions"])
+            self.assertIn("feb", fbd.cmd_doctor(str(repo))["trilogy_synergy"])
 
     def test_learn_persists_and_matches_custom_lesson(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -334,6 +338,49 @@ func boot() {
             self.assertIn("real_e2e_pg17_test.go", top["file"])
             self.assertIn("ACME_PROVISION_ROOT", top["env_switches"])
             self.assertIn("TestFullStackPG17", top["run_command"])
+            self.assertFalse(top["requires_manual_symbol"])
+
+            # Helper-only file with TestMain (no TestXxx) must set requires_manual_symbol=True and blank run_command
+            (pkg / "helper_e2e_test.go").write_text(
+                "package tokenapi\nfunc TestMain(m interface{}) { // realstack postgres bootstrap\n}\n",
+                encoding="utf-8",
+            )
+            # Add >310 dummy unit tests to verify 300-cap removal does not drop real_e2e_pg17_test.go
+            dummy_dir = repo / "internal" / "z_many"
+            dummy_dir.mkdir(parents=True)
+            for i in range(315):
+                (dummy_dir / f"a{i:03d}_test.go").write_text("package z_many\nfunc TestX(t *testing.T){}\n", encoding="utf-8")
+
+            res_strict_miss = fbd.probe_fixture_hunt(str(repo), scope_hints=["nonexistent_module_xyz"], strict_hints=True)
+            self.assertEqual(res_strict_miss["reusable_fixtures_found"], 0)
+            self.assertEqual(res_strict_miss["fixtures"], [])
+
+            res_full = fbd.probe_fixture_hunt(str(repo), scope_hints=["real_e2e_pg17_test"], strict_hints=True)
+            self.assertEqual(res_full["test_files_scanned"], 318)
+            self.assertEqual(res_full["fixtures"][0]["file"], "internal/tokenapi/real_e2e_pg17_test.go")
+
+            res_helper = fbd.probe_fixture_hunt(str(repo), scope_hints=["helper_e2e_test"], strict_hints=True)
+            self.assertTrue(res_helper["fixtures"][0]["requires_manual_symbol"])
+            self.assertEqual(res_helper["fixtures"][0]["run_command"], "")
+
+            # Pure unit file merely mentioning "postgres" error text must NOT trigger false positive PG fixture
+            (pkg / "unavail_reason_test.go").write_text(
+                'package tokenapi\nfunc TestUnavailableReason(t *testing.T) { _ = "postgres error reason" }\n',
+                encoding="utf-8",
+            )
+            res_fp = fbd.probe_fixture_hunt(str(repo), scope_hints=["unavail_reason_test"], strict_hints=True)
+            self.assertEqual(res_fp["reusable_fixtures_found"], 0)
+
+            # JS/TS E2E test using playwright/vitest must be discovered cleanly
+            fe_dir = repo / "e2e"
+            fe_dir.mkdir(parents=True)
+            (fe_dir / "login.spec.ts").write_text(
+                "import { test } from '@playwright/test';\ntest.describe('auth', () => { test('login', async () => {}); });\n",
+                encoding="utf-8",
+            )
+            res_js = fbd.probe_fixture_hunt(str(repo), scope_hints=["login.spec"], strict_hints=True)
+            self.assertEqual(res_js["reusable_fixtures_found"], 1)
+            self.assertIn("js_ts_e2e_harness", res_js["fixtures"][0]["tags"])
 
     def test_k8s_baseline_offline_pod_json_maps_git_sha_and_redacts_secrets(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -350,38 +397,104 @@ func boot() {
             subprocess.run(["git", "add", "."], cwd=repo, check=True)
             subprocess.run(["git", "commit", "-q", "-m", "newer main commit"], cwd=repo, check=True)
 
+            full_image_id = "containerd://sha256:abcdef1234567890fedcba0987654321abcdef1234567890fedcba0987654321extra_long_digest_tail"
             pod_json = Path(tmp) / "pods.json"
             pod_json.write_text(
                 json.dumps({
+                    "items": [
+                        {
+                            "metadata": {"name": "api-pod-1", "namespace": "app-dev", "labels": {"app": "api"}},
+                            "status": {
+                                "phase": "Running",
+                                "containerStatuses": [{"name": "api", "imageID": full_image_id, "ready": True, "restartCount": 1}],
+                            },
+                            "spec": {
+                                "containers": [{
+                                    "name": "api",
+                                    "image": f"ghcr.io/demo/api:git-{sha}",
+                                    "env": [
+                                        {"name": "ACME_MODE", "value": "prod"},
+                                        {"name": "ACME_PG_DSN", "value": "postgres://u:secret@db:5432/app"},
+                                        {"name": "ACME_TOKEN_SECRET", "valueFrom": {"secretKeyRef": {"name": "app-sec"}}},
+                                    ],
+                                }]
+                            },
+                        },
+                        {
+                            "metadata": {"name": "other-pod", "namespace": "other-ns", "labels": {"app": "worker"}},
+                            "spec": {"containers": [{"name": "worker", "image": "ghcr.io/demo/w:1"}]},
+                        },
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            job_json = Path(tmp) / "jobs.json"
+            job_json.write_text(
+                json.dumps({
                     "items": [{
-                        "metadata": {"name": "api-pod-1"},
-                        "status": {
-                            "phase": "Running",
-                            "containerStatuses": [{"name": "api", "ready": True, "restartCount": 1}],
-                        },
-                        "spec": {
-                            "containers": [{
-                                "name": "api",
-                                "image": f"ghcr.io/demo/api:git-{sha}",
-                                "env": [
-                                    {"name": "ACME_MODE", "value": "prod"},
-                                    {"name": "ACME_PG_DSN", "value": "postgres://u:secret@db:5432/app"},
-                                    {"name": "ACME_TOKEN_SECRET", "valueFrom": {"secretKeyRef": {"name": "app-sec"}}},
-                                ],
-                            }]
-                        },
+                        "metadata": {"name": "db-migrate-0049", "namespace": "app-dev", "labels": {"app": "api"}, "creationTimestamp": "2026-12-03T10:00:00Z"},
+                        "status": {"succeeded": 1, "failed": 0, "completionTime": "2026-12-03T10:00:30Z"},
                     }]
                 }),
                 encoding="utf-8",
             )
-            res = fbd.probe_k8s_baseline(str(repo), pod_json_file=str(pod_json))
-            self.assertTrue(res["reachable"])
+            res = fbd.probe_k8s_baseline(
+                str(repo),
+                namespace="app-dev",
+                selector="app=api",
+                pod_json_file=str(pod_json),
+                job_json_file=str(job_json),
+            )
+            self.assertTrue(res["input_loaded"])
+            self.assertFalse(res["cluster_reachable"])
+            self.assertEqual(res["pods_count"], 1)
+            self.assertEqual(res["recent_jobs"][0]["job"], "db-migrate-0049")
             c0 = res["pods"][0]["containers"][0]
+            self.assertEqual(c0["image_id"], full_image_id)
             self.assertEqual(c0["git_match"]["matched_sha"][:7], sha[:7])
             self.assertEqual(c0["git_match"]["head_commits_ahead"], 1)
             self.assertEqual(res["redacted_env"]["ACME_MODE"], "prod")
             self.assertIn("REDACTED", res["redacted_env"]["ACME_PG_DSN"])
             self.assertEqual(res["redacted_env"]["ACME_TOKEN_SECRET"], "<secretKeyRef:app-sec>")
+            self.assertIn("ledger record --env dev --namespace app-dev --git-commit", res["suggested_feb_ledger_cmd"])
+
+            # Fake @sha256 inside docs/ must NOT be matched as deployment baseline
+            (repo / "docs").mkdir(exist_ok=True)
+            (repo / "docs" / "sample.md").write_text(
+                "image: ghcr.io/demo/api@sha256:9999999999999999999999999999999999999999999999999999999999999999\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "docs/sample.md"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "docs fake digest"], cwd=repo, check=True)
+            pod_fake_doc = Path(tmp) / "pod_doc.json"
+            pod_fake_doc.write_text(
+                json.dumps({
+                    "kind": "Pod",
+                    "metadata": {"name": "doc-pod"},
+                    "spec": {"containers": [{"name": "api", "image": "ghcr.io/demo/api@sha256:9999999999999999999999999999999999999999999999999999999999999999"}]},
+                }),
+                encoding="utf-8",
+            )
+            res_doc = fbd.probe_k8s_baseline(str(repo), pod_json_file=str(pod_fake_doc))
+            self.assertEqual(res_doc["pods"][0]["containers"][0]["git_match"], {})
+
+            # Also verify digest-pinned (@sha256:...) image matches local deployment manifest & commit
+            (repo / "deploy.yaml").write_text("image: ghcr.io/demo/api@sha256:abcdef1234567890fedcba0987654321abcdef1234567890fedcba0987654321\n", encoding="utf-8")
+            subprocess.run(["git", "add", "deploy.yaml"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "pin digest release"], cwd=repo, check=True)
+            pod_digest = Path(tmp) / "pod_digest.json"
+            pod_digest.write_text(
+                json.dumps({
+                    "kind": "Pod",
+                    "metadata": {"name": "digest-pod"},
+                    "spec": {"containers": [{"name": "api", "image": "ghcr.io/demo/api@sha256:abcdef1234567890fedcba0987654321abcdef1234567890fedcba0987654321"}]},
+                }),
+                encoding="utf-8",
+            )
+            res_d = fbd.probe_k8s_baseline(str(repo), pod_json_file=str(pod_digest))
+            gm = res_d["pods"][0]["containers"][0]["git_match"]
+            self.assertEqual(gm["referenced_in"], "deploy.yaml:1")
+            self.assertEqual(gm["subject"], "pin digest release")
 
 
 if __name__ == "__main__":

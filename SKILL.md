@@ -76,6 +76,12 @@ Pass `--json` when piping structured evidence into subagent briefs.
   `python3 scripts/fbd.py learn --id PB-CUSTOM-01 --title "..." --signatures "sig1,sig2" --root-cause "..." --fast-check "..." --fix-pattern "..."`
 - **Clean Multi-Harness Sync**: `python3 scripts/fbd.py install [--target ...] [--apply]` (dry-run by default)
 
+## Trilogy Synergy & Handoff (`fbk` · `feb` · `fbd`)
+
+- **Isolation (`feb clean-run`)**: Every slice returned by `fbd locate-repro`, `fbd fixture-hunt`, and `fbd triage` includes an `isolated_command` wrapped with `feb clean-run` so ambient `PG*`/`KUBECONFIG`/`*_DSN` exports never pollute shared environments.
+- **Metadata Memory (`feb ledger`)**: Pipe `fbd k8s-baseline --repo . -n <ns> | feb ledger record --env dev --from-k8s-baseline -` so discovered Pod SHAs, digests, and namespaces persist across agent sessions.
+- **Worktree Hygiene (`fbk`)**: Inspect trilogy health via `fbd doctor --repo .` (`trilogy_synergy`) or `feb trilogy --repo .`, and cleanly close merged worktrees via `fbk close --apply`.
+
 ## Deep References
 - [references/multi-lang-rcl-playbook.md](references/multi-lang-rcl-playbook.md) — Shortest RCA paths for Go, TS/JS, Python, Rust, Java/Kotlin, PostgreSQL, and K8s.
 - [references/ai-coding-debugging-antipatterns.md](references/ai-coding-debugging-antipatterns.md) — 5 AI debugging traps & the 3-turn circuit breaker.

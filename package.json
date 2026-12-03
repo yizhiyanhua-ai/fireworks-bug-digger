@@ -1,6 +1,6 @@
 {
   "name": "@yizhiyanhua-ai/fireworks-bug-digger",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Zero-dependency deterministic 60-second multi-language causal root-cause debugger across Go, TypeScript/JS, Python, Rust, Java/Kotlin, PostgreSQL, and Kubernetes.",
   "keywords": [
     "claude-code",
@@ -36,6 +36,7 @@
     "test": "python3 -m unittest discover -s tests -v",
     "check": "python3 tools/distribution.py --check",
     "sync": "python3 tools/distribution.py --sync",
+    "prepack": "find . -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true",
     "version": "python3 scripts/fbd.py version"
   },
   "files": [

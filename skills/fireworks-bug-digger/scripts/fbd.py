@@ -22,12 +22,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import time
 from typing import Any
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 BUILTIN_PLAYBOOK_PATH = SKILL_ROOT / "references" / "builtin-playbooks.json"
@@ -857,24 +858,25 @@ def _resolve_repo_file(raw_path: str, repo: str, repo_files: list[str]) -> str |
     return None
 
 
-def _list_repo_files(repo: str) -> list[str]:
+def _list_repo_files(repo: str, cap: int = 50000) -> list[str]:
     if _has_rg():
         cmd = ["rg", "--files"] + [a for ex in EXCLUDED_GLOBS for a in ("-g", ex)] + [repo]
-        rc, out, _ = _run_cmd(cmd, timeout=5)
+        rc, out, _ = _run_cmd(cmd, timeout=8)
         if rc in (0, 1):
             rels = []
-            for p in out.splitlines()[:5000]:
+            for p in out.splitlines():
                 try:
                     rels.append(os.path.relpath(p, repo))
                 except ValueError:
                     rels.append(p)
-            return rels
+            rels.sort()
+            return rels[:cap] if cap > 0 else rels
     rels: list[str] = []
     for dp, dns, fns in os.walk(repo):
-        dns[:] = [d for d in dns if d not in SKIP_WALK_DIRS]
-        for fn in fns:
+        dns[:] = sorted(d for d in dns if d not in SKIP_WALK_DIRS)
+        for fn in sorted(fns):
             rels.append(os.path.relpath(os.path.join(dp, fn), repo))
-            if len(rels) >= 5000:
+            if cap > 0 and len(rels) >= cap:
                 return rels
     return rels
 
@@ -1202,6 +1204,63 @@ def _needs_gowork_off(repo: str) -> bool:
     return any((p / "go.work").exists() for p in (cur, cur.parent))
 
 
+def _discover_trilogy_skills() -> dict[str, dict[str, Any]]:
+    """探测本机安装的 Fireworks 三件套兄弟工具 (fbk / feb / fbd) 路径、版本与无 PATH 自足命令。"""
+    specs = (
+        ("fbk", "fireworks-branch-killer", "scripts/fbk.py", ("bin/fbk.js", "bin/fbk")),
+        ("feb", "fireworks-env-bridge", "scripts/feb.py", ("bin/feb",)),
+        ("fbd", "fireworks-bug-digger", "scripts/fbd.py", ("bin/fbd",)),
+    )
+    search_bases = [
+        SKILL_ROOT.parent,
+        Path.home() / ".agents" / "skills",
+        Path.home() / ".claude" / "skills",
+        Path.home() / ".codex" / "skills",
+    ]
+    out: dict[str, dict[str, Any]] = {}
+    for short, pkg_name, rel_script, rel_bins in specs:
+        found_dir: Path | None = None
+        for base in search_bases:
+            cand = base / pkg_name
+            if (cand / rel_script).is_file() or any((cand / rb).exists() for rb in rel_bins):
+                found_dir = cand
+                break
+        ver = None
+        if found_dir and (found_dir / "package.json").is_file():
+            try:
+                ver = json.loads((found_dir / "package.json").read_text(encoding="utf-8")).get("version")
+            except (OSError, json.JSONDecodeError):
+                pass
+        script_p = (found_dir / rel_script) if (found_dir and (found_dir / rel_script).is_file()) else None
+        bin_p = next(((found_dir / rb) for rb in rel_bins if found_dir and (found_dir / rb).exists()), None)
+        which_path = shutil.which(short)
+        resolved_bin = which_path or (str(bin_p) if bin_p else None)
+        cmd_str = resolved_bin or (f"python3 {shlex.quote(str(script_p))}" if script_p else short)
+        out[short] = {
+            "installed": bool(found_dir or which_path),
+            "version": ver,
+            "skill_dir": str(found_dir) if found_dir else None,
+            "script": str(script_p) if script_p else None,
+            "bin": resolved_bin,
+            "cmd": cmd_str,
+        }
+    return out
+
+
+def _wrap_with_feb_clean_run(repo: str, command_str: str) -> str:
+    """将原生单测命令包裹为可脱离 PATH 直接执行的 `feb clean-run --cwd <repo> -- ...`。"""
+    if not command_str:
+        return ""
+    inner = command_str.strip()
+    cd_prefix = f"cd {repo} && "
+    if inner.startswith(cd_prefix):
+        inner = inner[len(cd_prefix):].strip()
+    if inner.startswith("GOWORK=off "):
+        inner = inner[len("GOWORK=off "):].strip()
+    feb_cmd = _discover_trilogy_skills()["feb"]["cmd"]
+    return f"{feb_cmd} clean-run --cwd {shlex.quote(repo)} -- {inner}"
+
+
 def cmd_locate_repro(repo: str, suspect_files: list[str], symbol: str | None = None) -> dict[str, Any]:
     """根据疑似文件/包快速生成跨语言精准最小测试切片命令（Go/TS-JS/Py/Rust/Java）。"""
     cmds: list[dict[str, str]] = []
@@ -1228,16 +1287,19 @@ def cmd_locate_repro(repo: str, suspect_files: list[str], symbol: str | None = N
 
         if fpath.endswith(".go"):
             run_flag = f"-run '{symbol}'" if symbol else ""
+            raw_cmd = f"cd {repo} && {go_prefix}go test -v ./{pkg_dir} {run_flag}".strip()
             cmds.append({
                 "kind": "go_unit_slice",
-                "command": f"cd {repo} && {go_prefix}go test -v ./{pkg_dir} {run_flag}".strip(),
+                "command": raw_cmd,
+                "isolated_command": _wrap_with_feb_clean_run(repo, raw_cmd),
                 "race_command": f"cd {repo} && {go_prefix}go test -race -v ./{pkg_dir} {run_flag}".strip(),
                 "test_files": ", ".join(test_files[:4]),
             })
         elif fpath.endswith((".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx")):
             tfile = os.path.join(pkg_dir, test_files[0]) if test_files else pkg_dir
             runner = f"npx vitest run {tfile}" if has_vitest else f"node --test {tfile}"
-            cmds.append({"kind": "ts_js_slice", "command": f"cd {repo} && {runner}", "test_files": ", ".join(test_files[:4])})
+            raw_cmd = f"cd {repo} && {runner}"
+            cmds.append({"kind": "ts_js_slice", "command": raw_cmd, "isolated_command": _wrap_with_feb_clean_run(repo, raw_cmd), "test_files": ", ".join(test_files[:4])})
         elif fpath.endswith(".py"):
             if shutil.which("pytest"):
                 cmd_str = f"cd {repo} && pytest -q {os.path.join(pkg_dir, test_files[0]) if test_files else pkg_dir}"
@@ -1246,12 +1308,14 @@ def cmd_locate_repro(repo: str, suspect_files: list[str], symbol: str | None = N
                 cmd_str = f"cd {repo} && python3 -m unittest {mod} -v"
             else:
                 cmd_str = f"cd {repo} && python3 -m unittest discover -s {pkg_dir} -v"
-            cmds.append({"kind": "python_slice", "command": cmd_str, "test_files": ", ".join(test_files[:4])})
+            cmds.append({"kind": "python_slice", "command": cmd_str, "isolated_command": _wrap_with_feb_clean_run(repo, cmd_str), "test_files": ", ".join(test_files[:4])})
         elif fpath.endswith(".rs"):
             stem = os.path.splitext(os.path.basename(fpath))[0]
+            raw_cmd = f"cd {repo} && cargo test {symbol or stem} -- --nocapture"
             cmds.append({
                 "kind": "rust_slice",
-                "command": f"cd {repo} && cargo test {symbol or stem} -- --nocapture",
+                "command": raw_cmd,
+                "isolated_command": _wrap_with_feb_clean_run(repo, raw_cmd),
                 "test_files": ", ".join(test_files[:4]),
             })
         elif fpath.endswith((".java", ".kt")):
@@ -1262,7 +1326,7 @@ def cmd_locate_repro(repo: str, suspect_files: list[str], symbol: str | None = N
                 cmd_str = f"cd {repo} && mvn test -Dtest='*{cls}*'"
             else:
                 cmd_str = f"cd {repo} && test -f {rel}"
-            cmds.append({"kind": "java_slice", "command": cmd_str, "test_files": ", ".join(test_files[:4])})
+            cmds.append({"kind": "java_slice", "command": cmd_str, "isolated_command": _wrap_with_feb_clean_run(repo, cmd_str), "test_files": ", ".join(test_files[:4])})
     return {"repro_slices": cmds}
 
 
@@ -1377,6 +1441,7 @@ def cmd_doctor(repo: str | None = None, learn_file: str | None = None) -> dict[s
         "skill_root": str(SKILL_ROOT),
         "tools_available": tool_status,
         "playbooks": {"builtin": builtin_cnt, "learned": learned_cnt, "learned_path": str(learned_path)},
+        "trilogy_synergy": _discover_trilogy_skills(),
     }
     if repo and os.path.isdir(repo):
         report["repo_tech"] = detect_repo_languages(repo)
@@ -1386,7 +1451,7 @@ def cmd_doctor(repo: str | None = None, learn_file: str | None = None) -> dict[s
     return report
 
 
-def cmd_install(targets: list[str] | None = None, apply: bool = False) -> dict[str, Any]:
+def cmd_install(targets: list[str] | None = None, apply: bool = False, link_bin: bool = False) -> dict[str, Any]:
     """将 fireworks-bug-digger 一键纯净同步至多个 AI Coding Harness 技能目录。"""
     default_targets: list[str] = [str(Path.home() / ".agents" / "skills" / "fireworks-bug-digger")]
     for harness_dir in (Path.home() / ".claude", Path.home() / ".codex"):
@@ -1416,7 +1481,19 @@ def cmd_install(targets: list[str] | None = None, apply: bool = False) -> dict[s
         shutil.copytree(src, dst, ignore=_ignore)
         actions.append({"target": str(dst), "status": "synced"})
 
-    return {"source": str(src), "apply": apply, "results": actions}
+    bin_link_status = None
+    if link_bin:
+        local_bin = Path.home() / ".local" / "bin" / "fbd"
+        src_bin = src / "bin" / "fbd"
+        if not apply:
+            bin_link_status = {"target": str(local_bin), "status": "would_symlink", "source": str(src_bin)}
+        else:
+            local_bin.parent.mkdir(parents=True, exist_ok=True)
+            if local_bin.exists() or local_bin.is_symlink():
+                local_bin.unlink()
+            local_bin.symlink_to(src_bin)
+            bin_link_status = {"target": str(local_bin), "status": "symlinked", "source": str(src_bin)}
+    return {"source": str(src), "apply": apply, "results": actions, "bin_link": bin_link_status}
 
 
 def _score_test_fixture(fpath: str, repo: str, scope_hints: list[str]) -> dict[str, Any] | None:
@@ -1432,14 +1509,23 @@ def _score_test_fixture(fpath: str, repo: str, scope_hints: list[str]) -> dict[s
     tags: list[str] = []
     signal_weights = (
         ("real_stack_or_e2e", ("realstack", "fullstack", "e2e", "end_to_end", "integration"), 12),
-        ("real_db_pg", ("pg17", "postgres", "psycopg", "sqlx", "testcontainers", "create_async_engine"), 10),
-        ("provision_bootstrap", ("provision", "bootstrap", "migration", "applymigration", "conftest", "testmain", "springboottest"), 10),
+        ("real_db_pg", ("pg17", "psycopg", "sqlx", "testcontainers", "create_async_engine", "pgxpool", "database/sql"), 10),
+        ("js_ts_e2e_harness", ("playwright", "supertest", "setupserver", "mockserviceworker", "test.describe", "vitest", "beforeall"), 10),
+        ("provision_bootstrap", ("provision", "bootstrap", "applymigration", "conftest", "testmain", "springboottest"), 10),
         ("handler_wiring", ("newhandlerwith", "setupapp", "createapp", "newrouter", "fixtures"), 6),
     )
     for label, kws, w in signal_weights:
         if any(k in low for k in kws):
             score += w
             tags.append(label)
+
+    # Allow generic 'postgres'/'migration' mention only when paired with real stack/wiring/provision signals
+    if not tags and ("postgres" in low and ("provision" in low or "bootstrap" in low or "newhandlerwith" in low)):
+        score += 10
+        tags.append("real_db_pg")
+    elif tags and "real_db_pg" not in tags and "postgres" in low and len(tags) >= 1:
+        score += 4
+        tags.append("real_db_pg")
 
     if not tags:
         return None
@@ -1453,7 +1539,10 @@ def _score_test_fixture(fpath: str, repo: str, scope_hints: list[str]) -> dict[s
     for ln in lines:
         m = re.match(r"^\s*(?:func\s+(Test[A-Z]\w*)|(?:async\s+)?def\s+(test_\w+))\(", ln)
         if m:
-            entry_syms.append(m.group(1) or m.group(2))
+            sym = m.group(1) or m.group(2)
+            if sym == "TestMain":
+                continue
+            entry_syms.append(sym)
             if len(entry_syms) >= 4:
                 break
 
@@ -1466,9 +1555,12 @@ def _score_test_fixture(fpath: str, repo: str, scope_hints: list[str]) -> dict[s
     pkg_dir = os.path.dirname(rel) or "."
     go_prefix = "GOWORK=off " if _needs_gowork_off(repo) else ""
     run_cmd = ""
+    requires_manual_symbol = False
     if rel.endswith(".go"):
-        sym_flag = f"-run '^{entry_syms[0]}$'" if entry_syms else ""
-        run_cmd = f"cd {repo} && {go_prefix}go test -v ./{pkg_dir} {sym_flag}".strip()
+        if entry_syms:
+            run_cmd = f"cd {repo} && {go_prefix}go test -v ./{pkg_dir} -run '^{entry_syms[0]}$'".strip()
+        else:
+            requires_manual_symbol = True
     elif rel.endswith(".py"):
         run_cmd = f"cd {repo} && pytest -v {rel}" if shutil.which("pytest") else f"cd {repo} && python3 -m unittest {rel} -v"
     elif rel.endswith((".ts", ".tsx", ".js", ".mjs")):
@@ -1484,6 +1576,8 @@ def _score_test_fixture(fpath: str, repo: str, scope_hints: list[str]) -> dict[s
         "entry_tests": entry_syms,
         "env_switches": env_hints[:6],
         "run_command": run_cmd,
+        "isolated_command": _wrap_with_feb_clean_run(repo, run_cmd),
+        "requires_manual_symbol": requires_manual_symbol,
     }
 
 
@@ -1491,6 +1585,7 @@ def probe_fixture_hunt(
     repo: str,
     scope_hints: list[str] | None = None,
     limit: int = 10,
+    strict_hints: bool = False,
 ) -> dict[str, Any]:
     """发现仓库内可复用的全真 E2E/DB 测试夹具，避免 Agent 从零花费数十分钟手拼底座。"""
     hints = [h for h in (scope_hints or []) if h]
@@ -1498,32 +1593,49 @@ def probe_fixture_hunt(
     test_files = [
         os.path.join(repo, rf)
         for rf in repo_files
-        if _is_test_path(rf) or os.path.basename(rf) == "conftest.py"
+        if not rf.startswith(("docs/", "docs-evidence/"))
+        and "/docs/" not in rf
+        and (_is_test_path(rf) or os.path.basename(rf) == "conftest.py")
     ]
 
     ranked: list[dict[str, Any]] = []
-    # Prioritize files matching hints first when repo is huge, cap scan to 300 test files for <250ms speed
     ordered = sorted(
         test_files,
         key=lambda p: (-sum(1 for h in hints if h.lower() in p.lower()), p),
-    )[:300]
+    )
     for tf in ordered:
         scored = _score_test_fixture(tf, repo, hints)
-        if scored:
-            ranked.append(scored)
+        if not scored:
+            continue
+        if hints and strict_hints and not scored["matched_hints"]:
+            continue
+        ranked.append(scored)
 
     ranked.sort(key=lambda x: (-x["score"], x["file"]))
     return {
         "test_files_scanned": len(ordered),
+        "strict_hints": bool(hints and strict_hints),
+        "hint_matched_count": sum(1 for r in ranked if r.get("matched_hints")),
         "reusable_fixtures_found": len(ranked),
         "fixtures": ranked[:limit],
     }
 
 
-def _match_image_to_git(repo: str, image: str) -> dict[str, Any]:
-    """从镜像 tag / digest 中提取潜在 git SHA 并在本地仓只读查对应提交及与 HEAD 的偏移。"""
-    shas = re.findall(r"\b([0-9a-f]{7,40})\b", image)
-    for sha in shas:
+def _match_image_to_git(repo: str, image: str, env_list: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """从镜像 tag / env revision / @sha256 清单引用中提取 git commit 及与 HEAD 的偏移。"""
+    # 1. Inspect explicit git/revision env vars inside container spec if present
+    candidates: list[str] = []
+    for e in (env_list or []):
+        name = str(e.get("name") or "").upper()
+        val = str(e.get("value") or "")
+        if val and any(k in name for k in ("GIT_COMMIT", "COMMIT_SHA", "REVISION", "IMAGE_TAG")):
+            candidates.extend(re.findall(r"\b([0-9a-f]{7,40})\b", val))
+
+    # 2. Extract commit-like SHA from image tag portion (before @sha256:)
+    tag_part = image.split("@sha256:", 1)[0]
+    candidates.extend(re.findall(r"\b([0-9a-f]{7,40})\b", tag_part))
+
+    for sha in candidates:
         rc, out, _ = _run_cmd(["git", "-C", repo, "log", "-n1", "--format=%h|%ci|%s", sha], timeout=4)
         if rc == 0 and out.strip():
             parts = out.strip().split("|", 2)
@@ -1535,7 +1647,47 @@ def _match_image_to_git(repo: str, image: str) -> dict[str, Any]:
                 "subject": parts[2][:100] if len(parts) > 2 else "",
                 "head_commits_ahead": ahead,
             }
+
+    # 3. For digest-pinned images (@sha256:...), search repo deploy/manifest files for digest prefix (skip docs/tests)
+    dm = re.search(r"@sha256:([0-9a-f]{12,64})", image)
+    if dm:
+        prefix = dm.group(1)[:16]
+        hits = _rg_search(
+            prefix,
+            repo,
+            globs=["*.yaml", "*.yml", "*.json", "*.toml", "*.sh", "!docs/**", "!docs-evidence/**", "!tests/**", "!testdata/**", "!fixtures/**", "!*_test.*"],
+            fixed=True,
+            max_hits=5,
+        )
+        if hits:
+            mfile = os.path.relpath(hits[0][0], repo) if hits[0][0].startswith(repo) else hits[0][0]
+            rc, out, _ = _run_cmd(["git", "-C", repo, "log", "-n1", "--format=%h|%ci|%s", "--", mfile], timeout=4)
+            parts = out.strip().split("|", 2) if (rc == 0 and out.strip()) else []
+            return {
+                "matched_digest_prefix": prefix,
+                "referenced_in": f"{mfile}:{hits[0][1]}",
+                "matched_sha": parts[0] if parts else "",
+                "commit_date": parts[1] if len(parts) > 1 else "",
+                "subject": parts[2][:100] if len(parts) > 2 else "",
+            }
     return {}
+
+
+def _k8s_meta_matches(meta: dict[str, Any], namespace: str | None, selector: str | None) -> bool:
+    if namespace and meta.get("namespace") and meta.get("namespace") != namespace:
+        return False
+    if namespace and "namespace" not in meta:
+        return False
+    if selector:
+        labels = meta.get("labels") or {}
+        for pair in selector.split(","):
+            pair = pair.strip()
+            if not pair or "=" not in pair:
+                continue
+            sk, sv = pair.split("=", 1)
+            if labels.get(sk.strip()) != sv.strip():
+                return False
+    return True
 
 
 def probe_k8s_baseline(
@@ -1544,20 +1696,29 @@ def probe_k8s_baseline(
     selector: str | None = None,
     kubeconfig: str | None = None,
     pod_json_file: str | None = None,
+    job_json_file: str | None = None,
 ) -> dict[str, Any]:
     """只读采集运行态 Pod 镜像版本/状态/脱敏 Env 与迁移 Job 记录，秒级对齐真实部署基线。"""
     pods_raw: dict[str, Any] = {}
     jobs_raw: dict[str, Any] = {}
     source_mode = "offline"
 
-    if pod_json_file:
-        if not os.path.exists(pod_json_file):
-            return {"reachable": False, "error": f"pod json file not found: {pod_json_file}"}
-        try:
-            pods_raw = json.loads(Path(pod_json_file).read_text(encoding="utf-8", errors="ignore"))
-            source_mode = "pod_json_file"
-        except json.JSONDecodeError as exc:
-            return {"reachable": False, "error": f"invalid pod json: {exc}"}
+    if pod_json_file or job_json_file:
+        if pod_json_file:
+            if not os.path.exists(pod_json_file):
+                return {"input_loaded": False, "cluster_reachable": False, "reachable": False, "error": f"pod json file not found: {pod_json_file}"}
+            try:
+                pods_raw = json.loads(Path(pod_json_file).read_text(encoding="utf-8", errors="ignore"))
+            except json.JSONDecodeError as exc:
+                return {"input_loaded": False, "cluster_reachable": False, "reachable": False, "error": f"invalid pod json: {exc}"}
+        if job_json_file:
+            if not os.path.exists(job_json_file):
+                return {"input_loaded": False, "cluster_reachable": False, "reachable": False, "error": f"job json file not found: {job_json_file}"}
+            try:
+                jobs_raw = json.loads(Path(job_json_file).read_text(encoding="utf-8", errors="ignore"))
+            except json.JSONDecodeError as exc:
+                return {"input_loaded": False, "cluster_reachable": False, "reachable": False, "error": f"invalid job json: {exc}"}
+        source_mode = "offline_json" if (pod_json_file and job_json_file) else ("pod_json_file" if pod_json_file else "job_json_file")
     elif shutil.which("kubectl"):
         base_cmd = ["kubectl"]
         if kubeconfig:
@@ -1569,23 +1730,27 @@ def probe_k8s_baseline(
             pod_cmd.extend(["-l", selector])
         rc, out, err = _run_cmd(pod_cmd, timeout=8)
         if rc != 0:
-            return {"reachable": False, "source": "kubectl", "error": (err or out).strip()[:240]}
+            return {"input_loaded": False, "cluster_reachable": False, "reachable": False, "source": "kubectl", "error": (err or out).strip()[:240]}
         try:
             pods_raw = json.loads(out)
             source_mode = "kubectl"
         except json.JSONDecodeError as exc:
-            return {"reachable": False, "source": "kubectl", "error": f"bad kubectl json: {exc}"}
+            return {"input_loaded": False, "cluster_reachable": False, "reachable": False, "source": "kubectl", "error": f"bad kubectl json: {exc}"}
         # Best-effort fetch recent jobs (migration / deploy baseline)
-        jrc, jout, _ = _run_cmd(base_cmd + ["get", "jobs", "-o", "json"], timeout=6)
+        job_cmd = base_cmd + ["get", "jobs", "-o", "json"]
+        if selector:
+            job_cmd.extend(["-l", selector])
+        jrc, jout, _ = _run_cmd(job_cmd, timeout=6)
         if jrc == 0:
             try:
                 jobs_raw = json.loads(jout)
             except json.JSONDecodeError:
                 pass
     else:
-        return {"reachable": False, "error": "kubectl not installed and --pod-json-file not provided"}
+        return {"input_loaded": False, "cluster_reachable": False, "reachable": False, "error": "kubectl not installed and --pod-json-file/--job-json-file not provided"}
 
-    items = pods_raw.get("items") if isinstance(pods_raw.get("items"), list) else ([pods_raw] if pods_raw.get("kind") == "Pod" else [])
+    raw_items = pods_raw.get("items") if isinstance(pods_raw.get("items"), list) else ([pods_raw] if pods_raw.get("kind") == "Pod" else [])
+    items = [p for p in raw_items if _k8s_meta_matches(p.get("metadata") or {}, namespace, selector)]
     pod_summaries: list[dict[str, Any]] = []
     seen_env: dict[str, str] = {}
 
@@ -1603,12 +1768,12 @@ def probe_k8s_baseline(
             containers_out.append({
                 "name": cname,
                 "image": img,
-                "image_id": (cs.get("imageID") or "")[:90],
+                "image_id": cs.get("imageID") or "",
                 "ready": cs.get("ready"),
                 "restarts": cs.get("restartCount", 0),
                 "last_terminated_reason": last_st.get("reason"),
                 "last_exit_code": last_st.get("exitCode"),
-                "git_match": _match_image_to_git(repo, img),
+                "git_match": _match_image_to_git(repo, img, c.get("env")),
             })
             for e in (c.get("env") or []):
                 ek = str(e.get("name") or "").strip()
@@ -1624,17 +1789,22 @@ def probe_k8s_baseline(
 
         pod_summaries.append({
             "pod": meta.get("name"),
+            "namespace": meta.get("namespace"),
             "phase": status.get("phase"),
             "start_time": status.get("startTime"),
             "containers": containers_out,
         })
 
     recent_jobs: list[dict[str, Any]] = []
-    for jb in (jobs_raw.get("items") or []):
+    raw_jobs = jobs_raw.get("items") if isinstance(jobs_raw.get("items"), list) else ([jobs_raw] if jobs_raw.get("kind") == "Job" else [])
+    for jb in raw_jobs:
         jmeta = jb.get("metadata") or {}
+        if not _k8s_meta_matches(jmeta, namespace, selector):
+            continue
         jstat = jb.get("status") or {}
         recent_jobs.append({
             "job": jmeta.get("name"),
+            "namespace": jmeta.get("namespace"),
             "created_at": jmeta.get("creationTimestamp", ""),
             "succeeded": jstat.get("succeeded", 0),
             "failed": jstat.get("failed", 0),
@@ -1642,13 +1812,31 @@ def probe_k8s_baseline(
         })
     recent_jobs.sort(key=lambda x: x["created_at"], reverse=True)
 
+    is_online = source_mode == "kubectl"
+    # Emit copy-pasteable `feb ledger record` handoff command when namespace or commit/digest is discovered
+    suggested_ns = namespace or (pod_summaries[0].get("namespace") if pod_summaries else None) or "app-dev"
+    first_c = (pod_summaries[0].get("containers") or [{}])[0] if pod_summaries else {}
+    matched_sha = (first_c.get("git_match") or {}).get("matched_sha") or ""
+    img_ref = first_c.get("image_id") or first_c.get("image") or ""
+    feb_cmd = _discover_trilogy_skills()["feb"]["cmd"]
+    ledger_cmd_head = shlex.split(feb_cmd) if " " in feb_cmd else [feb_cmd]
+    ledger_parts = ledger_cmd_head + ["ledger", "record", "--env", "dev", "--namespace", suggested_ns]
+    if matched_sha:
+        ledger_parts.extend(["--git-commit", matched_sha])
+    if img_ref:
+        ledger_parts.extend(["--image-digest", img_ref])
+    suggested_cmd = " ".join(shlex.quote(p) for p in ledger_parts)
+
     return {
-        "reachable": True,
+        "input_loaded": True,
+        "cluster_reachable": is_online,
+        "reachable": is_online,
         "source": source_mode,
         "pods_count": len(pod_summaries),
         "pods": pod_summaries,
         "redacted_env": dict(sorted(seen_env.items())),
         "recent_jobs": recent_jobs[:15],
+        "suggested_feb_ledger_cmd": suggested_cmd,
     }
 
 
@@ -1671,6 +1859,9 @@ def run_triage(args: argparse.Namespace) -> dict[str, Any]:
     if not trace_file and not trace_text and args.error and (":" in args.error or "\n" in args.error):
         trace_text = args.error
 
+    # Only treat hint as a test-runner symbol if it actually looks like TestXxx or test_xxx
+    repro_symbol = hints[0] if (hints and re.match(r"^(?:Test[A-Z]\w*|test_\w+)$", hints[0])) else None
+
     fix_hints = list(dict.fromkeys(hints + [os.path.basename(d) for d in suspect_dirs if d]))
     with ThreadPoolExecutor(max_workers=7) as pool:
         f_d2 = pool.submit(probe_diff_radar, repo, suspect_files)
@@ -1679,7 +1870,7 @@ def run_triage(args: argparse.Namespace) -> dict[str, Any]:
         f_d6 = pool.submit(probe_lang_radar, repo, suspect_files or None)
         f_d7 = pool.submit(probe_stack_diff, repo, trace_text, trace_file) if (trace_file or trace_text) else None
         f_fix = pool.submit(probe_fixture_hunt, repo, fix_hints, 5)
-        f_repro = pool.submit(cmd_locate_repro, repo, suspect_files, hints[0] if hints else None)
+        f_repro = pool.submit(cmd_locate_repro, repo, suspect_files, repro_symbol)
 
         d2 = f_d2.result()
         d3 = f_d3.result()
@@ -1692,10 +1883,36 @@ def run_triage(args: argparse.Namespace) -> dict[str, Any]:
     if not repro["repro_slices"] and d7 and d7.get("causal_suspects"):
         sfiles = [c["repo_file"] for c in d7["causal_suspects"][:3] if c.get("repo_file")]
         if sfiles:
-            repro = cmd_locate_repro(repo, sfiles, hints[0] if hints else None)
+            repro = cmd_locate_repro(repo, sfiles, repro_symbol)
 
     d5 = probe_playbook_match(args.status, args.route, args.error, hints, d4, d1, d6)
     elapsed_ms = int((time.monotonic() - t0) * 1000)
+
+    # Trilogy synergy: link fbd triage findings directly to executable feb/fbk commands
+    trilogy = _discover_trilogy_skills()
+    feb_cmd = trilogy["feb"]["cmd"]
+    fbd_cmd = trilogy["fbd"]["cmd"]
+    fbk_cmd = trilogy["fbk"]["cmd"]
+    feb_state_base = Path(os.environ.get("FEB_STATE_DIR", str(Path.home() / ".cache" / "fireworks-env-bridge")))
+    has_feb_contract = os.path.isfile(os.path.join(repo, "env.contract.json"))
+    has_feb_ledger = (feb_state_base / "ledger.json").is_file()
+    is_linked_wt = os.path.isfile(os.path.join(repo, ".git"))
+    trilogy_steps: list[str] = [
+        f"{feb_cmd} preflight --repo {shlex.quote(repo)} --env dev",
+    ]
+    if d3.get("missing_in_runtime_env") or has_feb_contract:
+        trilogy_steps.append(f"{feb_cmd} parity --repo {shlex.quote(repo)} --env dev [--from-k8s-pod /tmp/pods.json]")
+    if repro["repro_slices"]:
+        iso = repro["repro_slices"][0].get("isolated_command")
+        if iso:
+            trilogy_steps.append(iso)
+    elif fixtures.get("fixtures") and fixtures["fixtures"][0].get("isolated_command"):
+        trilogy_steps.append(fixtures["fixtures"][0]["isolated_command"])
+    trilogy_steps.append(f"{fbd_cmd} k8s-baseline --repo {shlex.quote(repo)} | {feb_cmd} ledger record --env dev --from-k8s-baseline -")
+    if is_linked_wt:
+        trilogy_steps.append(f"{fbk_cmd} close --worktree {shlex.quote(repo)} --apply  # after PR merge")
+    else:
+        trilogy_steps.append(f"{fbk_cmd} slim --root {shlex.quote(repo)} --apply  # reclaim idle caches safely")
 
     return {
         "version": VERSION,
@@ -1711,6 +1928,12 @@ def run_triage(args: argparse.Namespace) -> dict[str, Any]:
         "D7_stack_diff": d7,
         "reusable_fixtures": fixtures.get("fixtures", [])[:5],
         "repro_slices": repro["repro_slices"],
+        "trilogy_handoff": {
+            "skills": {k: v["installed"] for k, v in trilogy.items()},
+            "feb_contract_present": has_feb_contract,
+            "feb_ledger_present": has_feb_ledger,
+            "next_actions": trilogy_steps,
+        },
     }
 
 
@@ -1770,8 +1993,16 @@ def _print_triage_human(rep: dict[str, Any]) -> None:
         print("\n[现成全真 E2E 夹具（禁止从零手拼 DB 底座，直接克隆复用）]")
         for fx in rep["reusable_fixtures"][:4]:
             print(f"  - score={fx['score']} {fx['file']} ({', '.join(fx['tags'])})")
-            if fx["run_command"]:
+            if fx.get("isolated_command"):
+                print(f"      iso: {fx['isolated_command']}")
+            elif fx["run_command"]:
                 print(f"      run: {fx['run_command']}")
+
+    th = rep.get("trilogy_handoff") or {}
+    if th.get("next_actions"):
+        print("\n[Trilogy 协同建议 (fbk · feb · fbd)]")
+        for step in th["next_actions"][:5]:
+            print(f"  -> {step}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1843,6 +2074,7 @@ def main(argv: list[str] | None = None) -> int:
     p_kb.add_argument("--selector", "-l", help="K8s label selector（如 app=api-server）")
     p_kb.add_argument("--kubeconfig", help="kubeconfig 路径")
     p_kb.add_argument("--pod-json-file", help="可选：离线 kubectl get pods -o json 文件")
+    p_kb.add_argument("--job-json-file", help="可选：离线 kubectl get jobs -o json 文件")
 
     p_ln = sub.add_parser("learn", help="沉淀新攻克的深层 Bug 模式到自进化手册")
     p_ln.add_argument("--id", required=True)
@@ -1859,6 +2091,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ins = sub.add_parser("install", help="跨 Harness / 工作区纯净同步部署本 Skill（默认预览）")
     p_ins.add_argument("--target", action="append", default=[], help="自定义目标路径（可多次指定）")
     p_ins.add_argument("--apply", action="store_true", help="实际执行同步覆盖（未传则为 dry-run）")
+    p_ins.add_argument("--link-bin", action="store_true", help="将 bin/fbd 软链到 ~/.local/bin/fbd")
 
     sub.add_parser("show-playbook", help="查看所有内置与已学习病灶规则")
     sub.add_parser("version", help="打印 fbd 版本号与能力清单")
@@ -1887,9 +2120,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(cmd_locate_repro(args.repo, args.file, args.symbol), ensure_ascii=False, indent=2))
     elif args.cmd == "fixture-hunt":
         hints = [h.strip() for h in re.split(r"[,;\s]+", args.hint) if h.strip()]
-        print(json.dumps(probe_fixture_hunt(args.repo, hints, args.limit), ensure_ascii=False, indent=2))
+        print(json.dumps(probe_fixture_hunt(args.repo, hints, args.limit, strict_hints=bool(hints)), ensure_ascii=False, indent=2))
     elif args.cmd == "k8s-baseline":
-        print(json.dumps(probe_k8s_baseline(args.repo, args.namespace, args.selector, args.kubeconfig, args.pod_json_file), ensure_ascii=False, indent=2))
+        print(json.dumps(probe_k8s_baseline(args.repo, args.namespace, args.selector, args.kubeconfig, args.pod_json_file, args.job_json_file), ensure_ascii=False, indent=2))
     elif args.cmd == "learn":
         sigs = [s.strip() for s in args.signatures.split(",") if s.strip()]
         print(json.dumps(cmd_learn(args.id, args.title, sigs, args.root_cause, args.fast_check, args.fix_pattern), ensure_ascii=False, indent=2))
@@ -1899,7 +2132,7 @@ def main(argv: list[str] | None = None) -> int:
             rep["all_playbooks"] = _load_playbooks()
         print(json.dumps(rep, ensure_ascii=False, indent=2))
     elif args.cmd == "install":
-        print(json.dumps(cmd_install(args.target or None, apply=args.apply), ensure_ascii=False, indent=2))
+        print(json.dumps(cmd_install(args.target or None, apply=args.apply, link_bin=args.link_bin), ensure_ascii=False, indent=2))
     elif args.cmd == "show-playbook":
         print(json.dumps(_load_playbooks(), ensure_ascii=False, indent=2))
     elif args.cmd == "version":

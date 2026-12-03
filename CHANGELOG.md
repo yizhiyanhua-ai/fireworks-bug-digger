@@ -2,6 +2,26 @@
 
 All notable changes to `fireworks-bug-digger` (`fbd`) will be documented in this file.
 
+## [2.2.0] - 2026-12-03
+
+### Added (Fireworks Trilogy Tight Integration: `fbk` · `feb` · `fbd`)
+- **Automatic `feb clean-run` isolation on repro & fixtures**: Every entry in `locate-repro`, `fixture-hunt`, and `triage` emits a self-contained `isolated_command` resolving executable `feb` even when absent from `PATH`; `triage` only forwards `-run` symbols matching `Test*`/`test_*` (never HTTP hint nouns).
+- **JS/TS E2E coverage & zero false-positive PG/digest matching**: Added Playwright/Vitest/Supertest/MSW recognition in `fixture-hunt`, eliminated standalone `"postgres"` mentions in plain unit tests, excluded `docs/`/`tests/` from `@sha256` manifest lookups in `k8s-baseline`, and added `install --link-bin`.
+- **Trilogy discovery & triage handoff**: `fbd doctor` reports sibling `fbk`/`feb`/`fbd` status via `trilogy_synergy`, and `fbd triage` appends `trilogy_handoff.next_actions` linking `feb preflight`, `feb parity`, piped `k8s-baseline -> feb ledger record`, and post-merge `fbk close`.
+
+## [2.1.2] - 2026-12-03
+
+### Fixed & Improved (from real multi-agent field validation)
+- **Full-repo `fixture-hunt` & strict hint matching**: Removed the 300-file fixture scan cap and lifted the `_list_repo_files` 5,000-file unsorted `rg --files` truncation (deterministic sort up to 50,000 files, skipping `docs/`/`docs-evidence/`) so integration fixtures in 10k+ file monorepos are never randomly dropped; explicit `--hint` queries enforce strict matching (`[]` on zero hits instead of unrelated fallbacks); suppresses package-wide Go test commands when a fixture file contains no `TestXxx` entrypoints (`requires_manual_symbol: true`).
+- **Accurate `k8s-baseline` offline/online semantics & Job support**: Added `--job-json-file` for offline Job baseline snapshots; preserved full untruncated `image_id` digests; split `input_loaded` vs `cluster_reachable` (`false` in offline JSON mode); enforced `--namespace` and `--selector` label filtering across both live and offline JSON inputs.
+- **Direct `fbd -> feb` handoff**: `k8s-baseline` now generates a copy-pasteable `suggested_feb_ledger_cmd` pre-filled with discovered namespace, matched git commit SHA, and image digest for instant `feb ledger record` persistence.
+- **`prepack` hygiene**: Synced `package.json` to `2.1.2` and added `prepack` `__pycache__` cleanup alongside stricter `.npmignore` globs.
+
+## [2.1.1] - 2026-12-03
+
+### Improved
+- **`k8s-baseline` `@sha256` digest lookup**: Correlates digest-pinned Pod images directly with repository manifest references and git commits when image tags do not carry explicit commit SHAs.
+
 ## [2.1.0] - 2026-12-03
 
 ### Added
